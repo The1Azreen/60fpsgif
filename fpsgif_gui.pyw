@@ -11,6 +11,8 @@ import math
 import os
 import queue
 import re
+import shutil
+import signal
 import subprocess
 import sys
 import threading
@@ -573,8 +575,11 @@ class App(tk.Tk):
         self.dark_title_bar()
 
         self.proc = None
+        self.pump = None
         self.cancelled = False
         self.outputs = []
+        self.workdir = None  # the converter's temp folder, removed here if it gets killed
+        self.partial = None  # the output being written right now, if any
         self.lines = queue.Queue()
 
         self.input_var = tk.StringVar()
@@ -1009,10 +1014,20 @@ class App(tk.Tk):
         inp = Path(self.input_var.get().strip().strip('"'))
         if not inp.is_file():
             raise ValueError("Choose an input video first.")
-        for name, var in (("FPS", self.fps_var), ("Width", self.width_var), ("GPU id", self.gpu_var)):
+        for name, var, low in (("FPS", self.fps_var, 1), ("Width", self.width_var, 0), ("GPU id", self.gpu_var, -1)):
             v = var.get().strip()
-            if v and not re.fullmatch(r"-?\d+", v):
-                raise ValueError(f"{name} must be a whole number.")
+            if v and (not re.fullmatch(r"-?\d+", v) or int(v) < low):
+                raise ValueError(f"{name} must be a whole number of {low} or more.")
+        try:
+            if self.start_var.get().strip() and fpsgif.parse_time(self.start_var.get().strip()) < 0:
+                raise ValueError
+        except ValueError:
+            raise ValueError("Start time must be seconds (e.g. 3.5) or hh:mm:ss.") from None
+        try:
+            if self.duration_var.get().strip() and float(self.duration_var.get().strip()) <= 0:
+                raise ValueError
+        except ValueError:
+            raise ValueError("Duration must be a number of seconds above 0.") from None
         if self.outdir_var.get().strip() and not Path(self.outdir_var.get().strip()).is_dir():
             raise ValueError("Output folder does not exist.")
 
@@ -1041,6 +1056,7 @@ class App(tk.Tk):
 
     def start(self, cmd, label):
         self.outputs = []
+        self.workdir = self.partial = None
         self.convert_btn.config(state="disabled", text="Converting…" if label == "Converting" else "Convert")
         self.install_btn.config(state="disabled")
         self.cutout_btn.config(state="disabled")
@@ -1060,15 +1076,38 @@ class App(tk.Tk):
         env = {**os.environ, "PYTHONUNBUFFERED": "1", "PYTHONIOENCODING": "utf-8"}
         self.proc = subprocess.Popen(
             cmd, cwd=ROOT, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-            text=True, encoding="utf-8", errors="replace", creationflags=NO_WINDOW)
+            text=True, encoding="utf-8", errors="replace", creationflags=NO_WINDOW,
+            start_new_session=sys.platform != "win32")  # own process group, so Cancel can stop ffmpeg/RIFE too
 
         def pump(proc):
             for line in proc.stdout:
+                # Tracked here rather than in drain_log so they are current even when quitting mid-run.
+                if line.startswith("@@workdir "):
+                    self.workdir = line[10:].rstrip()
+                    continue
+                m = re.search(r"\] -> (.+)$", line.rstrip())
+                if m:
+                    self.partial = m.group(1)
+                elif line.strip().startswith("done:"):
+                    self.partial = None
                 self.lines.put(line)
             proc.wait()
             self.lines.put(None)
 
-        threading.Thread(target=pump, args=(self.proc,), daemon=True).start()
+        self.pump = threading.Thread(target=pump, args=(self.proc,), daemon=True)
+        self.pump.start()
+
+    def clean_up_killed(self):
+        """A killed converter can't tidy up after itself: remove its temp frames and half-written output."""
+        if self.workdir:
+            shutil.rmtree(self.workdir, ignore_errors=True)
+        if self.partial:
+            try:
+                Path(self.partial).unlink(missing_ok=True)
+            except OSError:
+                pass
+            self.outputs = [p for p in self.outputs if p != self.partial]
+        self.workdir = self.partial = None
 
     def finished(self):
         code = self.proc.returncode if self.proc else None
@@ -1087,6 +1126,8 @@ class App(tk.Tk):
         self.shrink_btn.config(state="normal")
         self.cancel_btn.config(state="disabled")
         self.refresh_tools()
+        if cancelled:
+            self.clean_up_killed()
 
         done = [p for p in self.outputs if Path(p).is_file()]
         if done:
@@ -1126,7 +1167,10 @@ class App(tk.Tk):
             subprocess.run(["taskkill", "/T", "/F", "/PID", str(self.proc.pid)],
                            capture_output=True, creationflags=NO_WINDOW)
         else:
-            self.proc.terminate()
+            try:
+                os.killpg(self.proc.pid, signal.SIGTERM)
+            except OSError:
+                pass
 
     def open_result(self):
         done = [p for p in self.outputs if Path(p).is_file()]
@@ -1141,6 +1185,9 @@ class App(tk.Tk):
     def destroy(self):
         if self.proc and messagebox.askyesno("Quit", "A conversion is running. Stop it and quit?"):
             self.cancel()
+            if self.pump:
+                self.pump.join(timeout=5)  # finished() won't run once the window is gone
+            self.clean_up_killed()
         elif self.proc:
             return
         super().destroy()

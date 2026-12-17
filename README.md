@@ -94,7 +94,7 @@ python fpsgif.py clip.mp4 -s 3 -t 4 -w 360     # 4 s starting at 0:03, 360 px wi
 | `-w, --width` | Output width, `0` = original (default 480) |
 | `-s, --start` / `-t, --duration` | Trim the clip |
 | `--engine` | `auto`, `rife`, or `ffmpeg` |
-| `--rife-model` | RIFE model folder (default `rife-v4.6`; try `rife-anime` for cartoons) |
+| `--rife-model` | RIFE model folder (default `rife-v4.6`; try `rife-anime` for cartoons). Models older than v4 can only double the frame rate, so they double until they reach the target fps and the extra frames are dropped |
 | `--gpu` | GPU id for RIFE (`-1` = CPU) |
 | `--remove-bg` | Cut out the background with AI (see below) |
 | `--bg-color` | Background colour for MP4 with `--remove-bg` (default `black`) |

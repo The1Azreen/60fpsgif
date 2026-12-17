@@ -173,7 +173,9 @@ def main():
                                 capture_output=True, text=True, encoding="utf-8", errors="replace",
                                 creationflags=NO_WINDOW)
         if result.returncode != 0 or not out.is_file():
-            print(f"  Failed {src.name}: {result.stderr.strip().splitlines()[-1:] or ['unknown error']}")
+            out.unlink(missing_ok=True)  # don't leave a half-written file behind
+            error = (result.stderr.strip().splitlines() or ["unknown error"])[-1]
+            print(f"  Failed {src.name}: {error}")
             failed += 1
             continue
 
