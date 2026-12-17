@@ -34,6 +34,7 @@ GIF_MAX_FPS = 50
 FORMATS = ("gif", "webp", "apng", "mp4", "avif")
 DEFAULT_FPS = {"gif": 50, "webp": 60, "apng": 60, "mp4": 60, "avif": 60}
 SUFFIX = {"gif": ".gif", "webp": ".webp", "apng": ".png", "mp4": ".mp4", "avif": ".avif"}
+MIN_FIT_SIDE = 64  # --max-size won't shrink either side below this (SVT-AV1 can't encode smaller)
 HDR_TRANSFERS = {"smpte2084": "PQ", "arib-std-b67": "HLG"}
 # HDR -> SDR. Mobius keeps colours in the SDR range untouched and only rolls off the highlights.
 TONEMAP = ("zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,tonemap=tonemap=mobius:desat=0,"
@@ -116,6 +117,10 @@ class Progress:
 def parse_time(value):
     """Seconds from "3", "3.5", "01:02" or "00:01:02.5"."""
     return sum(float(part) * 60 ** i for i, part in enumerate(reversed(str(value).split(":"))))
+
+
+def human_size(n):
+    return f"{n / 1024 / 1024:.2f} MB" if n >= 1024 * 1024 else f"{n / 1024:.0f} KB"
 
 
 def arg_type(convert, ok, message):
@@ -274,10 +279,15 @@ def interpolate_ffmpeg(args, src_vf, target_fps):
     return [*trim_args(args), "-i", args.input], vf
 
 
-def encode(ffmpeg, fmt, inputs, vf, fps, out, on_progress=None, alpha=False, bg="black", hdr=None):
+def encode(ffmpeg, fmt, inputs, vf, fps, out, on_progress=None, alpha=False, bg="black", hdr=None, width=None):
     """Encode one output. alpha=(width, height) means the input frames carry transparency (background removed).
-    hdr = an HDR transfer from probe() makes AVIF a 10-bit HDR image with that transfer."""
+    hdr = an HDR transfer from probe() makes AVIF a 10-bit HDR image with that transfer.
+    width = scale the frames down to this width first (used by --max-size)."""
     base = [ffmpeg, "-hide_banner", "-y", *inputs]
+    if width:
+        vf = f"{vf},scale={width}:-2:flags=lanczos"
+        if alpha:  # same rounding as FFmpeg's -2: nearest even height
+            alpha = (width, round(width * alpha[1] / (alpha[0] * 2)) * 2)
     if fmt == "gif":
         # Build one palette tuned to this clip, then dither against it.
         graph = (
@@ -350,6 +360,9 @@ def main():
     p.add_argument("--hdr", action="store_true",
                    help="keep an HDR source as HDR: outputs a 10-bit HDR AVIF (default: tone-map to SDR)")
     p.add_argument("--bg-color", default="black", help="background colour for MP4 when using --remove-bg")
+    p.add_argument("--max-size", type=arg_type(float, lambda v: v > 0, "max size must be a number of MB above 0"),
+                   metavar="MB", help="keep each output under this many MB by shrinking its width "
+                                      "(e.g. 10 for Discord); fps and trim stay as set")
     p.add_argument("--keep-temp", action="store_true", help="keep extracted/interpolated frames")
     p.add_argument("-v", "--verbose", action="store_true")
     p.add_argument("--progress", action="store_true", help=argparse.SUPPRESS)  # machine-readable, for the GUI
@@ -450,17 +463,41 @@ def main():
                 with open(matte_dir / "00000001.png", "rb") as f:
                     cutout_size = struct.unpack(">II", f.read(24)[16:24])  # PNG IHDR width, height
 
-            # libwebp_anim only emits output when it finishes, so FFmpeg reports no progress for it.
-            report = progress.stage(encode_lo, 1, f"Encoding {fmt.upper()}", busy=fmt == "webp")
-            try:
-                encode(ffmpeg, fmt, inputs, vf, fps, out, on_progress=timed(report, clip),
-                       alpha=cutout_size if args.remove_bg else None, bg=args.bg_color, hdr=keep_hdr)
-            except BaseException:  # failed or interrupted: don't leave a broken, half-written file
-                out.unlink(missing_ok=True)
-                raise
+            # With --max-size, encode, and while the file is too big, re-encode narrower. Size grows
+            # with pixel count, so the width shrinks by the square root of how far over the limit it is.
+            # Interpolated / cut-out frames are reused, so each retry only costs an encode.
+            limit = args.max_size * 1024 * 1024 if args.max_size else None
+            full_width = cutout_size[0] if args.remove_bg else (args.width or info["width"])
+            aspect = info["height"] / info["width"]
+            min_width = min(max(MIN_FIT_SIDE, math.ceil(MIN_FIT_SIDE / aspect / 2) * 2), full_width)
+            width = None
+            for attempt in range(1, 7):
+                label = f"Encoding {fmt.upper()}" + (f" (fitting {args.max_size:g} MB, try {attempt})"
+                                                     if limit and attempt > 1 else "")
+                # libwebp_anim only emits output when it finishes, so FFmpeg reports no progress for it.
+                report = progress.stage(encode_lo, 1, label, busy=fmt == "webp")
+                try:
+                    encode(ffmpeg, fmt, inputs, vf, fps, out, on_progress=timed(report, clip),
+                           alpha=cutout_size if args.remove_bg else None, bg=args.bg_color, hdr=keep_hdr,
+                           width=width)
+                except BaseException:  # failed or interrupted: don't leave a broken, half-written file
+                    out.unlink(missing_ok=True)
+                    raise
+                size = out.stat().st_size
+                current = width or full_width
+                if not limit or size <= limit:
+                    break
+                smaller = int(current * math.sqrt(limit / size) * 0.95) // 2 * 2
+                smaller = max(min(smaller, current - 2), min_width)
+                if current <= min_width or attempt == 6:
+                    print(f"  warning: still {human_size(size)} at {current} px wide, over the "
+                          f"{human_size(limit)} limit. Trim the clip or lower the fps.")
+                    break
+                print(f"  {human_size(size)} is over {human_size(limit)}; "
+                      f"re-encoding at {smaller} px wide (was {current} px)")
+                width = smaller
             report(1)
-            size = out.stat().st_size / 1024 / 1024
-            print(f"  done: {size:.2f} MB")
+            print(f"  done: {human_size(size)}" + (f" at {width} px wide" if width else ""))
     finally:
         if args.keep_temp:
             print(f"\nTemp frames kept in {work}")

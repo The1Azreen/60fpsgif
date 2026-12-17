@@ -84,6 +84,7 @@ python fpsgif.py clip.mp4 -o smooth.mp4        # tiny 60 fps "GIF video" (like I
 python fpsgif.py clip.mp4 -o smooth.avif      # small 60 fps AVIF (can be transparent or HDR)
 python fpsgif.py clip.mp4 -f all               # GIF + WebP + APNG + MP4 + AVIF
 python fpsgif.py clip.mp4 -s 3 -t 4 -w 360     # 4 s starting at 0:03, 360 px wide
+python fpsgif.py clip.mp4 --max-size 10        # GIF that fits Discord's 10 MB limit
 ```
 
 | Option | Meaning |
@@ -93,6 +94,7 @@ python fpsgif.py clip.mp4 -s 3 -t 4 -w 360     # 4 s starting at 0:03, 360 px wi
 | `--fps` | Target fps (default 50 for GIF, 60 for others) |
 | `-w, --width` | Output width, `0` = original (default 480) |
 | `-s, --start` / `-t, --duration` | Trim the clip |
+| `--max-size` | Keep each output under this many MB by shrinking its width (see below) |
 | `--engine` | `auto`, `rife`, or `ffmpeg` |
 | `--rife-model` | RIFE model folder (default `rife-v4.6`; try `rife-anime` for cartoons). Models older than v4 can only double the frame rate, so they double until they reach the target fps and the extra frames are dropped |
 | `--gpu` | GPU id for RIFE (`-1` = CPU) |
@@ -132,6 +134,12 @@ Things to know:
 - HDR only looks like HDR on an HDR screen with HDR turned on (on Windows: Settings → Display → Use HDR). Elsewhere the viewer tone-maps it.
 - RIFE and the AI cutout work on 8-bit images, so frames they touch carry the HDR signal in 8 bits, and smooth gradients like skies can band slightly. With no interpolation (source already at the target fps), the AVIF is 10-bit from end to end.
 - Many sites re-encode uploads and may drop HDR. AVIF keeps it when the file is served as-is.
+
+## Fit a size limit
+
+High-fps GIFs get big fast, and most sites cap uploads (Discord: 10 MB without Nitro). `--max-size 10` (or **Max file size** in the app) keeps the output under 10 MB. If the first encode comes out bigger, it's re-encoded narrower until it fits. Size grows with the pixel count, so this usually takes one or two extra encodes. Interpolation and background removal run only once, so each retry costs just an encode.
+
+The fps and the trim are never changed: those are what you chose. If even 64 px isn't small enough, you get the smallest version with a warning, and the fix is a shorter clip or a lower `--fps`. With `-f all`, every format is fitted separately. MP4 and AVIF are so small they rarely need it.
 
 ## Why GIFs are capped at 50 fps
 

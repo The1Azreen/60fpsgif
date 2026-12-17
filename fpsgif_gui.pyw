@@ -593,6 +593,7 @@ class App(tk.Tk):
         self.model_var = tk.StringVar(value="rife-v4.6")
         self.gpu_var = tk.StringVar()
         self.verbose_var = tk.BooleanVar()
+        self.max_size_var = tk.StringVar()
         self.cutout_var = tk.BooleanVar()
         self.hdr_var = tk.BooleanVar()
         self.source_hdr = None  # the input's HDR transfer, or None for SDR
@@ -715,9 +716,17 @@ class App(tk.Tk):
         self.fps_hint = ttk.Label(opts, style="Hint.TLabel", wraplength=px(460))
         self.fps_hint.grid(row=3, column=0, columnspan=4, sticky="w", pady=(4, 0))
 
+        # Size target: blank = no limit. Presets are common upload limits.
+        self.field(opts, "Max file size (MB)",
+                   lambda p: ttk.Combobox(p, textvariable=self.max_size_var, width=8,
+                                          values=("", "5", "10", "25", "50")), 4, 0)
+        ttk.Label(opts, text="Blank = no limit. If the file comes out bigger, it's re-encoded narrower "
+                             "until it fits (e.g. 10 for Discord). Fps and trim stay as set.",
+                  style="Hint.TLabel", wraplength=px(330)).grid(row=4, column=1, columnspan=3, sticky="sw",
+                                                               padx=(10, 0), pady=(0, 8))
         self.adv_btn = ttk.Button(opts, text="▸  Advanced", style="Link.TButton", command=self.toggle_advanced)
         cut = ttk.Frame(opts, style="Card.TFrame")
-        cut.grid(row=4, column=0, columnspan=4, sticky="ew", pady=(12, 0))
+        cut.grid(row=5, column=0, columnspan=4, sticky="ew", pady=(12, 0))
         self.cutout_check = ttk.Checkbutton(cut, text="Remove background (AI)", variable=self.cutout_var,
                                             style="Card.TCheckbutton")
         self.cutout_check.pack(anchor="w")
@@ -727,16 +736,16 @@ class App(tk.Tk):
 
         # Only shown for HDR sources: keep HDR (HDR AVIF) or pass through as SDR (tone-mapped).
         self.hdr_row = ttk.Frame(opts, style="Card.TFrame")
-        self.hdr_row.grid(row=5, column=0, columnspan=4, sticky="ew", pady=(12, 0))
+        self.hdr_row.grid(row=6, column=0, columnspan=4, sticky="ew", pady=(12, 0))
         ttk.Checkbutton(self.hdr_row, text="Keep HDR (outputs HDR AVIF)", variable=self.hdr_var,
                         style="Card.TCheckbutton").pack(anchor="w")
         self.hdr_hint = ttk.Label(self.hdr_row, style="Hint.TLabel", wraplength=px(460))
         self.hdr_hint.pack(anchor="w", pady=(4, 0))
         self.hdr_row.grid_remove()
 
-        self.adv_btn.grid(row=6, column=0, columnspan=2, sticky="w", pady=(10, 0))
+        self.adv_btn.grid(row=7, column=0, columnspan=2, sticky="w", pady=(10, 0))
         self.adv = ttk.Frame(opts, style="Card.TFrame")
-        self.adv.grid(row=7, column=0, columnspan=4, sticky="ew", pady=(8, 0))
+        self.adv.grid(row=8, column=0, columnspan=4, sticky="ew", pady=(8, 0))
         for c in range(4):
             self.adv.columnconfigure(c, weight=1, uniform="adv")
         self.field(self.adv, "Engine",
@@ -806,6 +815,7 @@ class App(tk.Tk):
         self.log.tag_configure("step", foreground=ACCENT_HOVER, font=(MONO, 9, "bold"))
         self.log.tag_configure("good", foreground=GOOD)
         self.log.tag_configure("bad", foreground=BAD)
+        self.log.tag_configure("warn", foreground=WARN)
         self.log.tag_configure("info", foreground=TEXT)
         self.write_log("Choose a video and press Convert.\n", "cmd")
 
@@ -922,7 +932,8 @@ class App(tk.Tk):
             s = text.strip()
             tag = ("cmd" if s.startswith("$") else "step" if s.startswith("[") else
                    "good" if s.startswith("done") or s == "Finished." else
-                   "bad" if s.startswith(("Failed", "Command failed", "Error", "Traceback")) else "info")
+                   "bad" if s.startswith(("Failed", "Command failed", "Error", "Traceback")) else
+                   "warn" if s.startswith("warning:") else "info")
         self.log.config(state="normal")
         self.log.insert("end", text, tag)
         self.log.see("end")
@@ -1028,6 +1039,11 @@ class App(tk.Tk):
                 raise ValueError
         except ValueError:
             raise ValueError("Duration must be a number of seconds above 0.") from None
+        try:
+            if self.max_size_var.get().strip() and float(self.max_size_var.get().strip()) <= 0:
+                raise ValueError
+        except ValueError:
+            raise ValueError("Max file size must be a number of MB above 0, or blank for no limit.") from None
         if self.outdir_var.get().strip() and not Path(self.outdir_var.get().strip()).is_dir():
             raise ValueError("Output folder does not exist.")
 
@@ -1044,6 +1060,8 @@ class App(tk.Tk):
             cmd += ["--rife-model", self.model_var.get().strip()]
         if self.gpu_var.get().strip():
             cmd += ["--gpu", self.gpu_var.get().strip()]
+        if self.max_size_var.get().strip():
+            cmd += ["--max-size", self.max_size_var.get().strip()]
         if self.cutout_var.get():
             cmd.append("--remove-bg")
         if self.source_hdr and self.hdr_var.get():
